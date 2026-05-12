@@ -2,43 +2,41 @@ from pydantic import BaseModel, Field
 from typing import Literal, Optional, List
 
 class EntityModel(BaseModel):
-    """
-    The structured 'Nouns' found in a query. 
-    This allows the Strategy to perform exact Metadata Filtering.
-    """
-    candidate_name: Optional[str] = Field(
-        default=None, 
-        description="The full name of a candidate mentioned in the query."
+    candidate_name: List[str] = Field(
+        default_factory=list, 
+        description="List of candidate names. NEVER null. Use [] if none."
     )
     skills: List[str] = Field(
         default_factory=list, 
-        description="Programming languages, frameworks, or tools (e.g., Python, React)."
+        description="List of technical skills. NEVER null. Use [] if none."
     )
-    location: Optional[str] = Field(
-        default=None, 
-        description="Geographic locations or remote preferences."
+    # CHANGE THESE TO LISTS TO PREVENT THE 400 CRASH
+    location: List[str] = Field(
+        default_factory=list,
+        description="List of locations. NEVER null. Use [] if none."
     )
-    seniority: Optional[str] = Field(
-        default=None, 
-        description="Experience levels like 'Senior', 'Junior', or 'Lead'."
+    seniority: List[str] = Field(
+        default_factory=list,
+        description="List of seniority levels (e.g., Senior, Junior). NEVER null. Use [] if none."
     )
-
 class RouteDecision(BaseModel):
-    """Structured output for the Semantic Router."""
+    """Structured output for the Semantic Router (Desk 1)."""
     route: Literal[
-        "direct_search", 
-        "cross_reference", 
-        "summarize", 
-        "general_chat", 
-        "off_topic"
+        "direct_search",    # Searching for one specific person
+        "cross_reference",  # Comparing 2+ people or relative traits
+        "job_match",        # The 'Judge'/Map-Reduce logic for JDs
+        "summarize",        # Quick profile overview
+        "general_chat",     # HR/System questions
+        "off_topic"         # Non-recruitment queries
     ] = Field(
         description="The chosen cognitive pathway."
     )
     
-    # We now use our dedicated EntityModel here
     entities: EntityModel = Field(
         default_factory=lambda: EntityModel(),
         description="Categorized entities extracted from the user query."
     )
     
-    reasoning: str = Field(description="A brief explanation of why this route was chosen.")
+    reasoning: str = Field(
+        description="A brief explanation of why this route was chosen and how it resolved context (like 'him' to a name)."
+    )

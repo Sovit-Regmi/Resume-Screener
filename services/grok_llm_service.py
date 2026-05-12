@@ -51,6 +51,7 @@ class GroqLLMService(ILLMService):
         
         self._router_template = ChatPromptTemplate.from_messages([
             ("system", ROUTER_SYSTEM_PROMPT),
+            MessagesPlaceholder(variable_name="chat_history"),
             ("human", "{query}")
         ])
 
@@ -160,7 +161,7 @@ class GroqLLMService(ILLMService):
                
         }
 
-    def get_structured_output(self, template_key: TemplateKey,user_input: str, response_schema: Type[Any]) -> Any:
+    def get_structured_output(self, template_key: TemplateKey,variables: Dict[str, Any], response_schema: Type[Any]) -> Any:
         """
         Uses pre-compiled router template to return validated JSON/Pydantic objects.
         """
@@ -169,12 +170,14 @@ class GroqLLMService(ILLMService):
             structured_llm = self._fast_llm.with_structured_output(response_schema)
             if template_key == TemplateKey.ROUTE:
                 chain = self._router_template | structured_llm
-                variables = {"query": user_input}
+                
             elif template_key == TemplateKey.EXTRACT_IDENTITY:
                 chain = self._identity_extract_template | structured_llm
-                variables = {"pdf_content": user_input}
+               
             else:
                 raise ValueError(f"TemplateKey {template_key} is not supported for structured output.")
+            
+            return chain.invoke(variables)
             
 
             return chain.invoke(variables)

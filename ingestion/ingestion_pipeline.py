@@ -88,10 +88,11 @@ class CandidateIngestionPipeline(IDocumentIngestor):
             # We pass the snippet as user_input. The ILLMService handles the prompting.
             result = self.llm_service.get_structured_output(
                 template_key=TemplateKey.EXTRACT_IDENTITY,
-                user_input=text_snippet,
+                variables={"pdf_content": text_snippet},
                 response_schema=CandidateIdentity
             )
-            return result.candidate_name
+            extracted_name = result.candidate_name.strip().title()
+            return extracted_name
         except Exception as e:
             logger.error(f"LLM Name Extraction failed via Service: {e}")
             return "Unknown Candidate"

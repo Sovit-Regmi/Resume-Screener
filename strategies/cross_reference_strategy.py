@@ -1,7 +1,5 @@
 import logging
 from typing import List, Optional
-from langchain_core.documents import Document
-
 from interfaces import ILLMService
 from route_decision import RouteDecision
 from services.grok_llm_service import TemplateKey
@@ -10,92 +8,88 @@ logger = logging.getLogger(__name__)
 
 class CrossReferenceStrategy:
     """
-    DESK 3b: THE RECRUITER (Cross-Reference)
-    Orchestrates multi-entity retrieval, deduplication, and comparative analysis
-    using strict metadata filters across the candidate pool.
+    DESK 3b: THE COMPARATOR
+    Handles comparing multiple candidates by locking the search to specific names
+    while allowing the Vector DB to semantically relate skills.
+    Includes a verification layer to ensure data belongs to the correct candidates.
     """
-    def __init__(
-        self, 
-        retriever,                    # The Compression Retriever
-        llm_service: ILLMService      # The Universal Tool
-    ):
+    def __init__(self, retriever, llm_service: ILLMService):
         self.retriever = retriever
         self.llm_service = llm_service
-    
-    def execute(self, standalone_query: str, chat_history: List, decision: Optional[RouteDecision]) -> str:
-        """
-        Executes using the clean query and the entities extracted by the Router.
-        """
-        logger.info("CrossReferenceStrategy: Initiating multi-entity search...")
-        raw_documents: List[Document] = []
-        
+
+    def execute(self, standalone_query: str, chat_history: List, decision: RouteDecision) -> str:
+        logger.info("CrossReferenceStrategy: Executing comparative analysis.")
+
         try:
-            # 1. BUILD METADATA FILTERS (The Filter Net)
             search_kwargs = {}
-            filters = []
-
-            if decision and decision.entities:
-                # Add Location
-                if decision.entities.location:
-                    filters.append({"location": {"$eq": decision.entities.location}})
-                
-                # Add Seniority
-                if decision.entities.seniority:
-                    filters.append({"seniority": {"$eq": decision.entities.seniority}})
-
-                # Add Skills (Require the chunks to have these skills)
-                if decision.entities.skills:
-                    for skill in decision.entities.skills:
-                        filters.append({"skills": {"$in": [skill]}})
-
-            # Combine filters safely
-            if len(filters) > 1:
-                search_kwargs["filter"] = {"$and": filters}
-            elif len(filters) == 1:
-                search_kwargs["filter"] = filters[0]
-
-            # 2. RETRIEVE
-            if search_kwargs:
-                logger.info(f"Cross-Reference: Applying filters: {search_kwargs}")
-                # Search using the standalone query, but STRICTLY within the filtered pool
-                raw_documents = self.retriever.invoke(
-                    standalone_query,
-                    config={"configurable": {"search_kwargs": search_kwargs}}
-                )
-            else:
-                logger.info(f"Cross-Reference: Fetching context for: '{standalone_query}' (No filters)")
-                raw_documents = self.retriever.invoke(standalone_query)
-
-            # 3. ENHANCED DEDUPLICATION (Your brilliant hash logic!)
-            unique_texts = []
-            seen_content = set()
+            candidate_names = []
             
-            for doc in raw_documents:
+            # 1. THE HARD DOOR (Names)
+            # Normalize names to ensure the filter matches your metadata format
+            if decision.entities.candidate_name:
+                candidate_names = [n.strip().title() for n in decision.entities.candidate_name]
+                search_kwargs["filter"] = {"candidate_name": {"$in": candidate_names}}
+                logger.info(f"🔒 Multi-Name Filter: {candidate_names}")
+            
+            # 2. THE SOFT WINDOW (Skills)
+            # We append skills to the query text instead of filtering.
+            # This allows the Vector DB to find related concepts (e.g., 'Django' for 'Python').
+            search_text = standalone_query
+            if decision.entities.skills:
+                search_text += f" focus on: {', '.join(decision.entities.skills)}"
+
+            # 3. RETRIEVE
+            docs = self.retriever.invoke(
+                search_text, 
+                config={"configurable": {"search_kwargs": search_kwargs}}
+            )
+
+            # ---------------------------------------------------------
+            # 4. THE VERIFICATION GATE (The Bouncer)
+            # Ensures no 'stray' candidates leak into the comparison context.
+            # ---------------------------------------------------------
+            valid_docs = []
+            if candidate_names:
+                lower_requested_names = [n.lower() for n in candidate_names]
+                
+                for d in docs:
+                    doc_name = str(d.metadata.get("candidate_name", "")).strip().lower()
+                    if any(req_name in doc_name for req_name in lower_requested_names):
+                        valid_docs.append(d)
+                
+                if not valid_docs:
+                    name_str = " or ".join(candidate_names)
+                    logger.warning(f"Comparison Gate: No valid data found for {name_str}.")
+                    return f"I tried to compare those candidates, but I couldn't find relevant resume data for {name_str}."
+            else:
+                valid_docs = docs
+            # ---------------------------------------------------------
+
+            # 5. DEDUPLICATE
+            unique_texts = []
+            seen = set()
+            for doc in valid_docs:
                 content_hash = hash(doc.page_content)
-                if content_hash not in seen_content:
-                    if "system_initialization_placeholder" not in doc.page_content:
-                        unique_texts.append(doc.page_content)
-                        seen_content.add(content_hash)
+                if content_hash not in seen:
+                    unique_texts.append(doc.page_content)
+                    seen.add(content_hash)
 
             if not unique_texts:
-                return "I couldn't find candidates in the database matching those specific requirements to cross-reference."
+                return "I found the candidates, but no specific information matches your comparison criteria."
 
-            # Join with distinct separators since these might be from completely different resumes
-            context_text = "\n\n---\n\n".join(unique_texts)
+            context = "\n\n---\n\n".join(unique_texts)
 
-            # 4. THE SYNTHESIS STEP
-            logger.info(f"Writer: Comparing {len(unique_texts)} unique blocks.")
-            
-            # Use the correct template and PASS THE CONTEXT!
+            # 6. SYNTHESIZE
+            # The CROSS_REFERENCE template should be optimized to highlight differences/similarities.
             return self.llm_service.get_text_output(
-                template_key=TemplateKey.CROSS_REFERENCE, # Fixed typo
+                template_key=TemplateKey.CROSS_REFERENCE,
                 variables={
-                    "context": context_text,         # CRITICAL: Pass the deduplicated documents
-                    "question": standalone_query,    # Changed to match standard template keys
+                    "context": context,
+                    "question": standalone_query,
                     "chat_history": chat_history
                 }
             )
             
         except Exception as e:
-            logger.error(f"Cross-Reference execution failed: {e}")
-            return "An error occurred while attempting to compare the candidate pool."
+            logger.error(f"Cross Reference Strategy failed: {e}")
+            return "An error occurred while comparing the candidate profiles."

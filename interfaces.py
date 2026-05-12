@@ -28,7 +28,7 @@ class IStrategy(Protocol):
         ...
 
 class ILLMService(Protocol):
-    def get_structured_output(self, template_key: TemplateKey, user_input: str, response_schema: Type[Any]) -> Any:
+    def get_structured_output(self, template_key: TemplateKey, variables: Dict[str, Any], response_schema: Type[Any]) -> Any:
         ...
         
     def get_text_output(self, template_key: TemplateKey, variables: Dict[str, Any]) -> str:

@@ -1,7 +1,5 @@
 import logging
 from typing import List, Optional
-from langchain_core.documents import Document
-
 from interfaces import ILLMService
 from route_decision import RouteDecision
 from services.grok_llm_service import TemplateKey
@@ -12,76 +10,85 @@ class DirectSearchStrategy:
     """
     DESK 3a: THE WORKER (Direct Search)
     Executes a standard RAG pipeline designed for querying a SINGLE candidate.
-    Applies exact Metadata Filtering for the candidate's name, utilizes a 
-    Hybrid Retriever for semantic/keyword matching, and applies O(1) deduplication.
+    Includes a strict Verification Gate to prevent identity hallucinations.
     """
-    def __init__(
-        self, 
-        retriever,                   
-        llm_service: ILLMService     
-    ):
+    def __init__(self, retriever, llm_service: ILLMService):
         self.retriever = retriever
         self.llm_service = llm_service
 
     def execute(self, standalone_query: str, chat_history: List, decision: Optional[RouteDecision]) -> str:
-        """
-        Executes the search using the clean query, hard metadata filters, and deduplication.
-        """
         logger.info(f"DirectSearchStrategy executing for: '{standalone_query}'")
 
         try:
-            # 1. PREPARE THE METADATA FILTER (Pre-filtering)
             search_kwargs = {}
-            candidate_name = None
-
-            # Safely check if the Router gave us a RouteDecision and an EntityModel
-            if decision and decision.entities:
-                # Access the Pydantic attribute directly
-                candidate_name = decision.entities.candidate_name
-                
-                # If we have a specific person, lock the database to ONLY their chunks
-                if candidate_name and candidate_name.lower() != "unknown":
-                    logger.info(f"🔒 Applying Hard Metadata Filter for: {candidate_name}")
-                    search_kwargs["filter"] = {"candidate_name": candidate_name}
-
-            # 2. RETRIEVE
-            # We pass the filter into the retriever using LangChain's config dictionary.
-            # The Hybrid Retriever will now ONLY search inside this candidate's filtered chunks.
-            if search_kwargs:
-                docs = self.retriever.invoke(
-                    standalone_query, 
-                    config={"configurable": {"search_kwargs": search_kwargs}}
-                )
-            else:
-                # Fallback to global search if no name was extracted
-                logger.info("No candidate name found. Executing global hybrid search.")
-                docs = self.retriever.invoke(standalone_query)
+            candidate_names = []
             
-            # 3. FORMAT & DEDUPLICATE (The Last-Mile Safety Net)
+            # 1. METADATA FILTER SETUP (The Guest List)
+            # Refactored to handle the List[str] from our EntityModel
+            if decision and decision.entities and decision.entities.candidate_name:
+                candidate_names = [n.strip().title() for n in decision.entities.candidate_name]
+                # Use $in operator to support one or multiple names safely
+                search_kwargs["filter"] = {"candidate_name": {"$in": candidate_names}}
+                logger.info(f"🔒 Name Filter Applied: {candidate_names}")
+
+            # 2. QUERY REFINEMENT (The Soft Window)
+            # Append extracted skills to guide the semantic/keyword search
+            refined_query = standalone_query
+            if decision and decision.entities and decision.entities.skills:
+                skills_str = ", ".join(decision.entities.skills)
+                refined_query += f" focus on: {skills_str}"
+
+            # 3. RETRIEVE
+            docs = self.retriever.invoke(
+                refined_query, 
+                config={"configurable": {"search_kwargs": search_kwargs}}
+            )
+            
+ 
+
+            # ---------------------------------------------------------
+            # 4. THE VERIFICATION GATE (The Bouncer)
+            # CRITICAL: Even if the DB filtered it, we manually verify the chunks.
+            # This prevents Keyword Retrievers from leaking other candidates' data.
+            # ---------------------------------------------------------
+            valid_docs = []
+            if candidate_names:
+                lower_requested_names = [n.lower() for n in candidate_names]
+                
+                for d in docs:
+                    # Safely extract the candidate name from the chunk's metadata
+                    doc_name = str(d.metadata.get("candidate_name", "")).strip().lower()
+                    
+                    # If this chunk belongs to ANY of the requested names, keep it
+                    if any(req_name in doc_name for req_name in lower_requested_names):
+                        valid_docs.append(d)
+                
+                # If the DB returned docs, but none of them belong to the requested person:
+                if not valid_docs:
+                    name_str = ", ".join(candidate_names)
+                    logger.warning(f"Verification Gate Closed: No valid chunks found matching '{name_str}'.")
+                    return f"I searched the database for {name_str}, but I could not find a corresponding resume or profile."
+            else:
+                # If no names were requested (global search), all docs are valid
+                valid_docs = docs
+            # ---------------------------------------------------------
+
+            # 5. DEDUPLICATE (Apply only to verified documents)
             unique_texts = []
             seen_content = set()
-            
-            # Protect against Hybrid Retriever overlaps (BM25 and Vector returning the same chunk)
-            for doc in docs:
+            for doc in valid_docs:
                 content_hash = hash(doc.page_content)
                 if content_hash not in seen_content:
-                    if "system_initialization_placeholder" not in doc.page_content:
-                        unique_texts.append(doc.page_content)
-                        seen_content.add(content_hash)
+                    unique_texts.append(doc.page_content)
+                    seen_content.add(content_hash)
 
-            # Smart Fallback Message if the Retriever finds nothing
             if not unique_texts:
-                if candidate_name:
-                    return f"I found the candidate profile for {candidate_name}, but there was no specific info matching your question."
-                return "I couldn't find any relevant information in the documents to answer that query."
+                return "I couldn't find any specific information in the documents to answer that query."
 
-            # Join the perfectly unique chunks
             context_text = "\n\n---\n\n".join(unique_texts)
 
-            # 4. SYNTHESIZE
-            # Send the filtered, deduplicated chunks, the user's query, and history to the LLM
-            logger.info(f"Writer: Synthesizing {len(unique_texts)} unique blocks for {candidate_name or 'Global Search'}.")
-            
+            # 6. SYNTHESIS
+            logger.info(f"Synthesizing {len(unique_texts)} verified chunks.")
             return self.llm_service.get_text_output(
                 template_key=TemplateKey.SYNTHESIS,
                 variables={
@@ -90,7 +97,7 @@ class DirectSearchStrategy:
                     "chat_history": chat_history
                 },
             )
-                        
+            
         except Exception as e:
             logger.error(f"Direct Search failed: {e}")
-            return "An error occurred while trying to retrieve and synthesize the documents."
+            return "An error occurred during retrieval and synthesis."

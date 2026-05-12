@@ -22,7 +22,7 @@ from ingestion.ingestion_pipeline import CandidateIngestionPipeline
 from services.grok_llm_service import GroqLLMService
 from query_transformer import QueryTransformer
 from routes import SemanticRouting
-from orchestrator import RAGFascade
+from orchestrator import RAGFacade
 
 logger = logging.getLogger(__name__)
 
@@ -142,7 +142,7 @@ class AppContainer:
         # ---------------------------------------------------------
         # NEW: INJECTING EVERYTHING INTO THE MANAGER
         # ---------------------------------------------------------
-        self.rag = RAGFascade(
+        self.rag = RAGFacade(
             transformer=self.transformer,     
             router=self.router,               
             search_retrieval=self.compression_retriever, 
