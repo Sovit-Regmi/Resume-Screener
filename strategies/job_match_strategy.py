@@ -1,7 +1,6 @@
 import logging
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional
 from interfaces import ILLMService
-from route_decision import RouteDecision
 from services.grok_llm_service import TemplateKey
 
 logger = logging.getLogger(__name__)
@@ -18,19 +17,28 @@ class JobMatchStrategy:
         self.retriever = retriever
         self.llm_service = llm_service
 
-    def execute(self, standalone_query: str, chat_history: List, decision: RouteDecision) -> str:
+    def execute(
+        self, 
+        query: str, 
+        candidate_names: Optional[List[str]] = None, 
+        chat_history: Optional[List] = None
+    ) -> str:
+        """
+        Executes the Map-Reduce matching logic using direct arguments.
+        """
         logger.info("JobMatchStrategy: Initiating verified Map-Reduce reasoning.")
+        
+        # Ensure safe defaults for optional arguments
+        names = candidate_names or []
+        history = chat_history or []
 
         try:
-            # 1. IDENTIFY TARGETS
-            candidate_names = decision.entities.candidate_name or []
-            
-            # 2. THE MAP PHASE: Create Individual Evaluations
+            # 1. THE MAP PHASE: Create Individual Evaluations
             # We fetch data and bundle it by candidate identity.
             candidate_data = (
-                self._retrieve_specific_candidates(candidate_names, standalone_query)
-                if candidate_names else 
-                self._retrieve_global_candidates(standalone_query)
+                self._retrieve_specific_candidates(names, query)
+                if names else 
+                self._retrieve_global_candidates(query)
             )
 
             if not candidate_data:
@@ -47,13 +55,13 @@ class JobMatchStrategy:
                     template_key=TemplateKey.SUMMARY,
                     variables={
                         "context": context,
-                        "question": f"Act as an expert recruiter. Evaluate this candidate's fit for: {standalone_query}",
+                        "question": f"Act as an expert recruiter. Evaluate this candidate's fit for: {query}",
                         "chat_history": []  
                     }
                 )
                 scorecards.append(f"### Candidate: {name}\n{evaluation}")
 
-            # 3. THE REDUCE PHASE: Final Comparison & Ranking
+            # 2. THE REDUCE PHASE: Final Comparison & Ranking
             logger.info(f"Reducing: Ranking {len(scorecards)} verified candidates.")
             
             all_evaluations_context = "\n\n---\n\n".join(scorecards)
@@ -62,8 +70,8 @@ class JobMatchStrategy:
                 template_key=TemplateKey.SYNTHESIS,
                 variables={
                     "context": all_evaluations_context,
-                    "question": f"Based on these evaluations, who is the best fit for: {standalone_query}?",
-                    "chat_history": chat_history
+                    "question": f"Based on these evaluations, who is the best fit for: {query}?",
+                    "chat_history": history
                 }
             )
 

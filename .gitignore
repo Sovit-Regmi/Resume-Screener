@@ -55,3 +55,4 @@ coverage.xml
 .venv
 pip-log.txt
 pip-delete-this-directory.txt
+nyc_job_db

@@ -1,70 +1,88 @@
 import logging
 from typing import List, Optional
-from langchain_core.documents import Document
-
-# 1. We ONLY need the universal service and the decision contract
 from interfaces import ILLMService
-from route_decision import RouteDecision
-
-# Make sure to import your summary prompt!
-from prompts.summary_prompts import SUMMARY_SYSTEM_PROMPT
+from services.grok_llm_service import TemplateKey
 
 logger = logging.getLogger(__name__)
-from services.grok_llm_service import TemplateKey
 
 class SummarizeStrategy:
     """
     DESK 3: THE WORKER (Summarization)
     Executes a broad retrieval (High K) and generates a structured executive summary.
+    Now optimized for Tool Calling with strict identity filtering.
     """
     def __init__(
         self,
-        retriever,                    # The Summary Ensemble (High K)
+        retriever,                    # Your Summary Ensemble (High K, e.g., k=100)
         llm_service: ILLMService      # The Universal Tool
     ):
         self.retriever = retriever
         self.llm_service = llm_service
     
-    def execute(self, standalone_query: str,chat_history: List,decision: Optional[RouteDecision]) -> str:
+    def execute(
+        self, 
+        standalone_query: str, 
+        candidate_name: str, 
+        chat_history: Optional[List] = None
+    ) -> str:
         """
-        Executes using the CLEAN query provided by the Orchestrator.
-        No memory or rewriters needed here!
+        Executes a broad-context summary for a specific candidate.
         """
-        logger.info(f"Summarization Search Query: '{standalone_query}'")
+        logger.info(f"Executing Summary for: '{candidate_name}'")
+        
+        history = chat_history or []
         
         try:
-            # 1. THE RETRIEVAL STEP
-            # Note: The 'retriever' here is your Ensemble with High K (e.g., 20 chunks)
-            context_chunks: List[Document] = self.retriever.invoke(standalone_query)
+            # 1. METADATA FILTER SETUP
+            # We enforce a hard filter so the broad retrieval ONLY pulls chunks 
+            # belonging to the requested candidate.
+            clean_name = candidate_name.strip().title()
+            search_kwargs = {"filter": {"candidate_name": clean_name}}
+
+            # 2. THE RETRIEVAL STEP
+            # Uses the High-K retriever to get as much of the resume as possible
+            context_chunks = self.retriever.invoke(
+                standalone_query,
+                config={"configurable": {"search_kwargs": search_kwargs}}
+            )
             
             if not context_chunks:
-                return "I couldn't find the specific documents requested for summarization."
+                return f"I couldn't find any documents for {clean_name} in the database."
 
-            # 2. TEXT EXTRACTION & CLEANING
-            # Your exact logic here was perfect! Keep it.
-            context_texts = [
-                doc.page_content for doc in context_chunks 
-                if "system_initialization_placeholder" not in doc.page_content
-            ]
+            # 3. VERIFICATION & CLEANING
+            # Ensure the chunks actually belong to the candidate (Bouncer logic)
+            valid_texts = []
+            for doc in context_chunks:
+                doc_name = str(doc.metadata.get("candidate_name", "")).strip().title()
+                if clean_name in doc_name and "system_initialization_placeholder" not in doc.page_content:
+                    valid_texts.append(doc.page_content)
 
-            if not context_texts:
-                return "The document storage appears to be empty or the requested data is missing."
+            if not valid_texts:
+                return f"Verification failed: No verified resume chunks found for {clean_name}."
 
-            # Join the massive block of text
-            full_context = "\n\n---\n\n".join(context_texts)
+            # 4. DEDUPLICATION
+            # Summary retrievers often pull overlapping parents/children; we must de-duplicate.
+            unique_texts = []
+            seen = set()
+            for text in valid_texts:
+                if text not in seen:
+                    unique_texts.append(text)
+                    seen.add(text)
 
-            # 3. THE SYNTHESIS STEP
-            # The Worker uses the heavy-duty model via the Service
-            logger.info(f"Synthesizing executive summary from {len(context_texts)} context blocks.")
+            full_context = "\n\n---\n\n".join(unique_texts)
+
+            # 5. THE SYNTHESIS STEP
+            logger.info(f"Synthesizing executive summary from {len(unique_texts)} verified chunks.")
             
             return self.llm_service.get_text_output(
-            template_key=TemplateKey.SUMMARY,
-            variables={
-                "context": full_context,
-                "question": standalone_query,
-                "chat_history": chat_history
-            }
-        )
+                template_key=TemplateKey.SUMMARY,
+                variables={
+                    "context": full_context,
+                    "question": standalone_query,
+                    "chat_history": history
+                }
+            )
+
         except Exception as e:
             logger.error(f"Summarization execution failed: {e}")
-            return "An error occurred while generating the summary. Please try again."
+            return f"An error occurred while generating the summary for {candidate_name}."

@@ -1,5 +1,4 @@
 from typing import List, Optional, Protocol, Type, Any, Dict
-from route_decision import RouteDecision
 from enum import Enum
 
 class TemplateKey(str, Enum):
@@ -9,9 +8,8 @@ class TemplateKey(str, Enum):
     SUMMARY = "summary"
     OFF_TOPIC = "off_topic"
     CROSS_REFERENCE = "cross_reference"
-    ROUTE = "route"
+   
     EXTRACT_IDENTITY = "extract_entity"
-
 
 class IMemory(Protocol):
     def get_messages(self) -> List[Dict]:
@@ -23,8 +21,16 @@ class IMemory(Protocol):
         ...
 
 class IStrategy(Protocol):
-    def execute(self, standalone_query: str, chat_history: List,decision: Optional[RouteDecision]) -> str:
-        """Every worker strategy MUST have this method."""
+    """
+    Every worker strategy now follows a clean, argument-based signature.
+    """
+    def execute(
+        self, 
+        standalone_query: str, 
+        candidate_names: Optional[List[str]] = None, 
+        skills: Optional[List[str]] = None, 
+        chat_history: Optional[List] = None
+    ) -> str:
         ...
 
 class ILLMService(Protocol):
@@ -34,10 +40,11 @@ class ILLMService(Protocol):
     def get_text_output(self, template_key: TemplateKey, variables: Dict[str, Any]) -> str:
         ...
 
-class IQueryTransformer(Protocol):
-    def transform(self, history: list, user_input: str) -> str:
+    def get_agent_llm(self, tools: List[Any]) -> Any:
+        """New: Returns an LLM instance with bound tools."""
         ...
 
-class IRouter(Protocol):
-    def route_query(self, standalone_query: str) -> RouteDecision:
+class IQueryTransformer(Protocol):
+    def transform(self, user_input: str, chat_history: List) -> str:
         ...
+

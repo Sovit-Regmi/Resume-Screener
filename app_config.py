@@ -21,7 +21,6 @@ from ingestion.ingestion_pipeline import CandidateIngestionPipeline
 # The New Linear Pipeline Components!
 from services.grok_llm_service import GroqLLMService
 from query_transformer import QueryTransformer
-from routes import SemanticRouting
 from orchestrator import RAGFacade
 
 logger = logging.getLogger(__name__)
@@ -60,28 +59,26 @@ class AppContainer:
             top_n=self.settings.reranker.top_n
         )
         
-      
-       
-
-        # B. Boot the wrapper Service (Desk 3 Tooling)
+        # 3. LLM Services
         self.llm_service = GroqLLMService(self.settings.groq)
         self.transformer = QueryTransformer(llm_service=self.llm_service)
         
-
-        
-        # C. Inject the Service into the Router (Desk 2)
-        self.router = SemanticRouting(llm_service=self.llm_service)
+        # NOTE: SemanticRouting (Desk 2) is REMOVED. 
+        # The Agent LLM handles routing via tool calling now.
 
     def _init_retrieval(self):
         """Step 2: Wire up the complex hybrid retrieval pipeline."""
         logger.info("Initializing Retrieval Pipeline...")
 
         self.docstore = InMemoryStore()
-        # Initialize Memory!
-        self.memory = LangChainMemoryAdapter(self.llm_service._fast_llm
-        , 
-        max_token_limit=1000  # Summarize everything older than ~750 words
-    )
+        
+        # Memory Adapter
+        self.memory = LangChainMemoryAdapter(
+            self.llm_service._fast_llm, 
+            max_token_limit=1000 
+        )
+        
+        # Parent/Child Splitters
         parent_splitter = RecursiveCharacterTextSplitter(
             chunk_size=self.settings.parent_splitter.chunk_size,
             chunk_overlap=self.settings.parent_splitter.chunk_overlap
@@ -91,6 +88,7 @@ class AppContainer:
             chunk_overlap=self.settings.child_splitter.chunk_overlap
         )
         
+        # Search & Summary Retrievers
         self.search_parent_retriever = ParentDocumentRetriever(
             vectorstore=self.vector_store.vector_store, 
             docstore=self.docstore,
@@ -107,16 +105,14 @@ class AppContainer:
             search_kwargs={"k": self.settings.retrieval.summary_k}
         )
         
+        # BM25 Setup
         all_parent_docs = list(self.docstore.store.values())
         effective_corpus = [doc.page_content for doc in all_parent_docs if doc]
-        
         if not effective_corpus:
-            logger.info("Initializing BM25 with placeholder (Database is empty).")
             effective_corpus = ["system_initialization_placeholder"]
-        
         self.bm25_retriever = BM25Retriever(corpus=effective_corpus)
 
-        # Search Ensemble + Reranking
+        # Ensemble Retrievers
         self.search_ensemble_retriever = EnsembleRetriever(
             retrievers=[self.search_parent_retriever, self.bm25_retriever],
             weights=self.settings.retrieval.ensemble_weights 
@@ -126,7 +122,6 @@ class AppContainer:
             base_retriever=self.search_ensemble_retriever
         )
 
-        # Summary Ensemble (No Reranking Needed)
         self.summary_ensemble_retriever = EnsembleRetriever(
             retrievers=[self.summary_parent_retriever, self.bm25_retriever],
             weights=self.settings.retrieval.ensemble_weights 
@@ -136,25 +131,29 @@ class AppContainer:
         """Step 3: Build the final user-facing routers and pipelines."""
         logger.info("Initializing Orchestration...")
         
-        self.pipeline = CandidateIngestionPipeline(parent_retriever=self.search_parent_retriever,bm25_retriever=self.bm25_retriever
-                                                   ,llm_service=self.llm_service,ledger_path="data/ingestion_layer.json")
+        # Ingestion Pipeline
+        self.pipeline = CandidateIngestionPipeline(
+            parent_retriever=self.search_parent_retriever,
+            bm25_retriever=self.bm25_retriever,
+            llm_service=self.llm_service,
+            ledger_path="data/ingestion_layer.json"
+        )
         
         # ---------------------------------------------------------
-        # NEW: INJECTING EVERYTHING INTO THE MANAGER
+        # NEW: CLEAN RAGFACADE INJECTION
         # ---------------------------------------------------------
         self.rag = RAGFacade(
             transformer=self.transformer,     
-            router=self.router,               
+            # 'router' argument is removed here!
             search_retrieval=self.compression_retriever, 
             summary_retrieval=self.summary_ensemble_retriever,
             llm_service=self.llm_service,     
             memory=self.memory                
         )
-        
-        
-
-    def get_app(self) -> SimpleNamespace:
+    def get_app(self):
         """Returns the final booted application objects."""
+        from types import SimpleNamespace # Ensure this is imported at the top of your file if it isn't!
+        
         return SimpleNamespace(
             rag=self.rag,              # Your unified chat entry point
             pipeline=self.pipeline,    # Your ingestion entry point

@@ -1,7 +1,6 @@
 import logging
 from typing import List, Optional
 from interfaces import ILLMService
-from route_decision import RouteDecision
 from services.grok_llm_service import TemplateKey
 
 logger = logging.getLogger(__name__)
@@ -17,26 +16,41 @@ class CrossReferenceStrategy:
         self.retriever = retriever
         self.llm_service = llm_service
 
-    def execute(self, standalone_query: str, chat_history: List, decision: RouteDecision) -> str:
-        logger.info("CrossReferenceStrategy: Executing comparative analysis.")
+    def execute(
+        self, 
+        standalone_query: str, 
+        candidate_names: List[str], 
+        skills: Optional[List[str]] = None, 
+        chat_history: Optional[List] = None
+    ) -> str:
+        """
+        Executes a comparative search across multiple specific candidates.
+        """
+        logger.info(f"CrossReferenceStrategy: Comparing {candidate_names}")
+
+        history = chat_history or []
+        requested_skills = skills or []
 
         try:
             search_kwargs = {}
-            candidate_names = []
+            normalized_names = []
             
-            # 1. THE HARD DOOR (Names)
-            # Normalize names to ensure the filter matches your metadata format
-            if decision.entities.candidate_name:
-                candidate_names = [n.strip().title() for n in decision.entities.candidate_name]
-                search_kwargs["filter"] = {"candidate_name": {"$in": candidate_names}}
-                logger.info(f"🔒 Multi-Name Filter: {candidate_names}")
+            # 1. THE HARD DOOR (Metadata Filtering)
+            if candidate_names:
+                normalized_names = [n.strip().title() for n in candidate_names]
+                # Filter strictly to the candidates the LLM identified
+                search_kwargs["filter"] = {"candidate_name": {"$in": normalized_names}}
+                logger.info(f"🔒 Multi-Name Filter Applied: {normalized_names}")
             
-            # 2. THE SOFT WINDOW (Skills)
-            # We append skills to the query text instead of filtering.
-            # This allows the Vector DB to find related concepts (e.g., 'Django' for 'Python').
+            # 2. THE SOFT WINDOW (Query Refinement)
+            # We use semantic search for skills to find synonyms/related tech.
             search_text = standalone_query
-            if decision.entities.skills:
-                search_text += f" focus on: {', '.join(decision.entities.skills)}"
+            if requested_skills:
+                search_text += f" focus on: {', '.join(requested_skills)}"
+            else:
+                # If no skills mentioned, provide a semantic hint for the Vector DB
+                # to fetch high-value sections like Experience and Technical Skills.
+                search_text = f"Comprehensive professional summary, work experience, and core competencies of {', '.join(normalized_names)}"
 
             # 3. RETRIEVE
             docs = self.retriever.invoke(
@@ -46,11 +60,11 @@ class CrossReferenceStrategy:
 
             # ---------------------------------------------------------
             # 4. THE VERIFICATION GATE (The Bouncer)
-            # Ensures no 'stray' candidates leak into the comparison context.
+            # Ensures chunks for 'Candidate A' don't get used for 'Candidate B'
             # ---------------------------------------------------------
             valid_docs = []
-            if candidate_names:
-                lower_requested_names = [n.lower() for n in candidate_names]
+            if normalized_names:
+                lower_requested_names = [n.lower() for n in normalized_names]
                 
                 for d in docs:
                     doc_name = str(d.metadata.get("candidate_name", "")).strip().lower()
@@ -58,14 +72,14 @@ class CrossReferenceStrategy:
                         valid_docs.append(d)
                 
                 if not valid_docs:
-                    name_str = " or ".join(candidate_names)
+                    name_str = " and ".join(normalized_names)
                     logger.warning(f"Comparison Gate: No valid data found for {name_str}.")
-                    return f"I tried to compare those candidates, but I couldn't find relevant resume data for {name_str}."
+                    return f"I searched for {name_str}, but I couldn't find enough resume data to make a side-by-side comparison."
             else:
                 valid_docs = docs
             # ---------------------------------------------------------
 
-            # 5. DEDUPLICATE
+            # 5. DEDUPLICATE (Ensure no redundant text enters the synthesis context)
             unique_texts = []
             seen = set()
             for doc in valid_docs:
@@ -75,21 +89,21 @@ class CrossReferenceStrategy:
                     seen.add(content_hash)
 
             if not unique_texts:
-                return "I found the candidates, but no specific information matches your comparison criteria."
+                return "I found the candidates, but their resumes don't contain specific information regarding those criteria."
 
             context = "\n\n---\n\n".join(unique_texts)
 
             # 6. SYNTHESIZE
-            # The CROSS_REFERENCE template should be optimized to highlight differences/similarities.
+            # Uses the dedicated CROSS_REFERENCE template to format a comparative response
             return self.llm_service.get_text_output(
                 template_key=TemplateKey.CROSS_REFERENCE,
                 variables={
                     "context": context,
                     "question": standalone_query,
-                    "chat_history": chat_history
+                    "chat_history": history
                 }
             )
             
         except Exception as e:
             logger.error(f"Cross Reference Strategy failed: {e}")
-            return "An error occurred while comparing the candidate profiles."
+            return "I encountered an error while trying to compare those candidate profiles."

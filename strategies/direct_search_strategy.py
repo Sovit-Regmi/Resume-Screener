@@ -1,7 +1,6 @@
 import logging
 from typing import List, Optional
 from interfaces import ILLMService
-from route_decision import RouteDecision
 from services.grok_llm_service import TemplateKey
 
 logger = logging.getLogger(__name__)
@@ -16,26 +15,36 @@ class DirectSearchStrategy:
         self.retriever = retriever
         self.llm_service = llm_service
 
-    def execute(self, standalone_query: str, chat_history: List, decision: Optional[RouteDecision]) -> str:
-        logger.info(f"DirectSearchStrategy executing for: '{standalone_query}'")
+    def execute(
+        self, 
+        query: str, 
+        candidate_names: List[str], 
+        skills: Optional[List[str]] = None, 
+        chat_history: Optional[List] = None
+    ) -> str:
+        logger.info(f"DirectSearchStrategy executing for: '{query}'")
+        
+        # Ensure we have safe defaults to prevent NoneType iteration errors
+        if chat_history is None:
+            chat_history = []
+        if skills is None:
+            skills = []
 
         try:
             search_kwargs = {}
-            candidate_names = []
+            normalized_names = []
             
-            # 1. METADATA FILTER SETUP (The Guest List)
-            # Refactored to handle the List[str] from our EntityModel
-            if decision and decision.entities and decision.entities.candidate_name:
-                candidate_names = [n.strip().title() for n in decision.entities.candidate_name]
+            # 1. METADATA FILTER SETUP (The Hard Door)
+            if candidate_names:
+                normalized_names = [n.strip().title() for n in candidate_names]
                 # Use $in operator to support one or multiple names safely
-                search_kwargs["filter"] = {"candidate_name": {"$in": candidate_names}}
-                logger.info(f"🔒 Name Filter Applied: {candidate_names}")
+                search_kwargs["filter"] = {"candidate_name": {"$in": normalized_names}}
+                logger.info(f"🔒 Name Filter Applied: {normalized_names}")
 
             # 2. QUERY REFINEMENT (The Soft Window)
-            # Append extracted skills to guide the semantic/keyword search
-            refined_query = standalone_query
-            if decision and decision.entities and decision.entities.skills:
-                skills_str = ", ".join(decision.entities.skills)
+            refined_query = query
+            if skills:
+                skills_str = ", ".join(skills)
                 refined_query += f" focus on: {skills_str}"
 
             # 3. RETRIEVE
@@ -43,8 +52,6 @@ class DirectSearchStrategy:
                 refined_query, 
                 config={"configurable": {"search_kwargs": search_kwargs}}
             )
-            
- 
 
             # ---------------------------------------------------------
             # 4. THE VERIFICATION GATE (The Bouncer)
@@ -52,8 +59,8 @@ class DirectSearchStrategy:
             # This prevents Keyword Retrievers from leaking other candidates' data.
             # ---------------------------------------------------------
             valid_docs = []
-            if candidate_names:
-                lower_requested_names = [n.lower() for n in candidate_names]
+            if normalized_names:
+                lower_requested_names = [n.lower() for n in normalized_names]
                 
                 for d in docs:
                     # Safely extract the candidate name from the chunk's metadata
@@ -65,7 +72,7 @@ class DirectSearchStrategy:
                 
                 # If the DB returned docs, but none of them belong to the requested person:
                 if not valid_docs:
-                    name_str = ", ".join(candidate_names)
+                    name_str = ", ".join(normalized_names)
                     logger.warning(f"Verification Gate Closed: No valid chunks found matching '{name_str}'.")
                     return f"I searched the database for {name_str}, but I could not find a corresponding resume or profile."
             else:
@@ -93,7 +100,7 @@ class DirectSearchStrategy:
                 template_key=TemplateKey.SYNTHESIS,
                 variables={
                     "context": context_text,
-                    "question": standalone_query,
+                    "question": query,
                     "chat_history": chat_history
                 },
             )
